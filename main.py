@@ -17,6 +17,7 @@ URL = 'https://api.my.egnetwork.ru/api/mcp'
 lock = asyncio.Lock()
 last_power = 0.0
 panels = set()
+startup_task = None
 PANEL_FILE = 'panels.json'
 
 async def egn(name, **args):
@@ -66,8 +67,29 @@ async def panel():
 def allowed(i):
     return i.guild_id == GUILD
 
+async def notify_start(channel, user_id, message):
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        await asyncio.sleep(5)
+        try:
+            state = (await egn('game_server_status')).get('state')
+            if state == 'running' and await minecraft() is not None:
+                await channel.send(f'<@{user_id}> 🟢 Сервер запущен! Можно заходить.\nIP: `{ADDRESS}`', allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=user_id)]))
+                if message:
+                    await message.edit(embed=await panel(), view=Controls())
+                return
+        except discord.HTTPException:
+            logging.exception('Startup notification failed')
+            return
+        except Exception:
+            logging.warning('Startup check failed')
+    try:
+        await channel.send(f'<@{user_id}> ⚠️ За 3 минуты не удалось подтвердить запуск Minecraft. Проверь статус.', allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=user_id)]))
+    except discord.HTTPException:
+        logging.exception('Startup timeout notification failed')
+
 async def power(i, signal):
-    global last_power
+    global last_power, startup_task
     if not allowed(i) or (signal != 'start' and not i.permissions.administrator):
         return await i.response.send_message('Недостаточно прав.',ephemeral=True)
     await i.response.defer(ephemeral=True)
@@ -75,6 +97,8 @@ async def power(i, signal):
         try:
             if time.monotonic()-last_power < 30:
                 return await i.followup.send('Подожди 30 секунд между командами.',ephemeral=True)
+            if signal == 'start' and startup_task and not startup_task.done():
+                return await i.followup.send('Запуск уже проверяется.', ephemeral=True)
             s = await egn('game_server_status')
             state = s.get('state')
             if (signal=='start' and state!='offline') or (signal!='start' and state!='running'):
@@ -82,7 +106,13 @@ async def power(i, signal):
             last_power = time.monotonic()
             result = await egn('game_server_power',signal=signal)
             if not result.get('ok'): raise RuntimeError('Power not confirmed')
-            await i.followup.send('Команда принята EGN. Ожидай обновления статуса.',ephemeral=True)
+            if signal == 'start':
+                startup_task = asyncio.create_task(notify_start(i.channel, i.user.id, i.message))
+                await i.followup.send('🟡 Сервер запускается. Уведомлю, когда можно будет зайти.', ephemeral=True)
+            else:
+                if signal == 'stop' and startup_task and not startup_task.done():
+                    startup_task.cancel()
+                await i.followup.send('Команда принята EGN. Ожидай обновления статуса.',ephemeral=True)
         except Exception:
             await i.followup.send('EGN не подтвердил операцию. Проверь статус перед повтором.',ephemeral=True)
 
